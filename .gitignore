@@ -1,0 +1,14 @@
+/.bundle/
+/vendor/bundle/
+/.ruby-version
+/.yardoc/
+/_yardoc/
+/doc/
+/pkg/
+*.gem
+*.log
+*.pid
+/tmp/
+var/
+configs/*.toml
+!configs/config.toml.example

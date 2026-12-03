@@ -1,0 +1,32 @@
+name: Ruby package CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Check Ruby syntax
+        run: |
+          bundle exec ruby -c lib/ll/rb.rb
+          bundle exec ruby -c src/launcher/ll-rb
+          bundle exec ruby -c src/launcher/main.rb
+          bundle exec ruby -c src/launcher/bot.rb
+      - name: Run native tests
+        run: bundle exec ruby -Ilib -Itest test/test_ll_rb.rb
+      - name: Parse shortest syntax example
+        run: bundle exec ruby -Ilib -e 'require "ll/rb"; LL::RB::DSLParser.parse(File.read("examples/shortest-syntax-bot.rb"))'

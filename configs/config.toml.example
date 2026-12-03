@@ -1,0 +1,30 @@
+name = "lazygram"
+listen = "127.0.0.1:8080"
+mode = "webhook"
+workers = 9
+queue_capacity = 1024
+spool_path = "var/updates.spool"
+dlq_path = "var/updates.dlq"
+webhook_path = "/telegram/webhook"
+webhook_secret = "change-me"
+api_schema_url = "https://raw.githubusercontent.com/ll-tg/api/main/api.min.json"
+api_timeout = 30
+api_requests_per_second = 30
+api_retry_max_attempts = 3
+api_retry_base_delay = 1.0
+api_retry_max_delay = 30.0
+# Optional root for relative local Telegram file uploads.
+file_root = "assets"
+[telegram]
+token = ""
+polling_timeout = 25
+polling_limit = 100
+polling_offset_path = "var/updates.offset"
+[security]
+cert = ""
+key = ""
+ca = ""
+verify_client = false
+[retry]
+max_attempts = 8
+base_delay = 1.0
