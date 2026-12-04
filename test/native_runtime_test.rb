@@ -3,6 +3,7 @@
 require "minitest/autorun"
 require "tmpdir"
 require "rbconfig"
+require "timeout"
 require "ll/rb"
 
 class NativeRuntimeTest < Minitest::Test
@@ -463,5 +464,29 @@ class NativeRuntimeTest < Minitest::Test
     assert_match(/schema-checked calls require/, assert_raises(LL::RB::Error) {
       telegram.call_get_checked("getMe")
     }.message)
+  end
+
+  def test_interval_scheduler_waits_for_active_callback_on_stop
+    scheduler = LL::RB::IntervalScheduler.new
+    entered = Queue.new
+    release = Queue.new
+    calls = 0
+    scheduler.add(0) { flunk "invalid task ran" }
+    scheduler.add(0.005) do
+      calls += 1
+      entered << true
+      release.pop
+    end
+
+    assert scheduler.start
+    refute scheduler.start
+    Timeout.timeout(1) { entered.pop }
+    stopper = Thread.new { scheduler.stop }
+    sleep 0.02
+    assert stopper.alive?, "stop must wait for the running callback"
+    release << true
+    Timeout.timeout(1) { stopper.join }
+    refute scheduler.running?
+    assert_equal 1, calls
   end
 end

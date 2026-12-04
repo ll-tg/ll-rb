@@ -83,6 +83,8 @@ ruby src/launcher/ll-rb src/launcher/bot.rb
 
 The launcher defaults to `main.rb` when no source path is supplied. It owns config handling and startup. Running `ruby main.rb` directly is not the launcher path. See [`examples/shortest-syntax-bot.rb`](../../examples/shortest-syntax-bot.rb) for a complete raw shortest-syntax example; launch it with `ruby src/launcher/ll-rb examples/shortest-syntax-bot.rb`.
 
+`LL::RB::IntervalScheduler` is an independent process-local helper. Register a task with `scheduler.add(30) { refresh_cache }`, call `scheduler.start`, and call `scheduler.stop` during shutdown; `stop` wakes and joins task threads. Tasks first run after their interval and callbacks for one task do not overlap. It is not automatically attached to a `Bot` or the canonical daemon scheduler configuration.
+
 ## Parity boundary
 
 The Ruby port includes a bundled parser for canonical method-free shortest syntax and supports ordinary Ruby callbacks through its native API. Telegram update keys and schema-generated actions are available subject to local validation and configuration. Language blocks (`@language`) and named language-block route targets are outside the parser grammar; use Ruby callbacks/DSL blocks in ordinary `.rb` source. No cross-language runtime or block permission mechanism is provided, and no claim of exact whole-platform parity is made.

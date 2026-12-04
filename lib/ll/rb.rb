@@ -13,6 +13,7 @@ require "fileutils"
 require "pathname"
 require "pstore"
 require "zlib"
+require_relative "rb/scheduler"
 
 module LL
   module RB
