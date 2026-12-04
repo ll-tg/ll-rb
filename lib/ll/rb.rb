@@ -2048,6 +2048,8 @@ module LL
         @event_handlers = Hash.new { |hash, key| hash[key] = [] }
         @shutdown_hooks = []
         @reload_hooks = []
+        @scheduler = IntervalScheduler.new
+        @scheduler_started = false
         @stop = false
         @lease_monitor_mutex = Mutex.new
         @lease_monitor_condition = ConditionVariable.new
@@ -2115,6 +2117,12 @@ module LL
       def on_reload(&block) = (@reload_hooks << block)
       def reload! = (@reload_hooks.each(&:call); true)
       alias reload reload!
+
+      def every(every_seconds, callback = nil, &block)
+        raise RuntimeError, "scheduled tasks must be registered before bot startup" if @scheduler_started
+        @scheduler.add(every_seconds, callback, &block)
+        self
+      end
 
       def route(pattern, *action_args, event: nil, payload: nil, reply: nil, **route_options, &block)
         event_name = event&.to_s
@@ -2217,10 +2225,14 @@ module LL
         end
         lease_keeper = start_lease_keeper if mode.to_s == "polling" && @lease
         workers = Array.new(@worker_count) { Thread.new { worker_loop } }
+        @scheduler_started = true
+        @scheduler.start
         trap_signals
         mode.to_s == "webhook" ? serve_webhook(listen, webhook_path, webhook_secret, tls) : poll_loop
       ensure
         stop
+        @scheduler.stop
+        @scheduler_started = false
         lease_keeper&.join
         workers&.each(&:join)
         @lease&.release rescue nil

@@ -489,4 +489,36 @@ class NativeRuntimeTest < Minitest::Test
     refute scheduler.running?
     assert_equal 1, calls
   end
+
+  def test_bot_every_is_lifecycle_managed_and_joins_active_callback
+    bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                          spool_path: "", dlq_path: "", workers: 0)
+    entered_run = Queue.new
+    entered_callback = Queue.new
+    release = Queue.new
+    bot.define_singleton_method(:poll_loop) do
+      entered_run << true
+      sleep 0.001 until @stop
+    end
+    registered = bot.every(0.005) do
+      entered_callback << true
+      release.pop
+    end
+    assert_same bot, registered
+
+    runtime = Thread.new { bot.run(mode: "polling") }
+    Timeout.timeout(1) { entered_run.pop }
+    Timeout.timeout(1) { entered_callback.pop }
+    assert_raises(RuntimeError) { bot.every(1) {} }
+    bot.stop
+    sleep 0.02
+    assert runtime.alive?, "run cleanup must wait for an active scheduled callback"
+    release << true
+    Timeout.timeout(1) { runtime.join }
+
+    failed = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                             spool_path: "", dlq_path: "", workers: 0)
+    assert_raises(ArgumentError) { failed.run(mode: "invalid") }
+    assert_same failed, failed.every(1) {}
+  end
 end

@@ -83,7 +83,7 @@ ruby src/launcher/ll-rb src/launcher/bot.rb
 
 The launcher defaults to `main.rb` when no source path is supplied. It owns config handling and startup. Running `ruby main.rb` directly is not the launcher path. See [`examples/shortest-syntax-bot.rb`](../../examples/shortest-syntax-bot.rb) for a complete raw shortest-syntax example; launch it with `ruby src/launcher/ll-rb examples/shortest-syntax-bot.rb`.
 
-`LL::RB::IntervalScheduler` is an independent process-local helper. Register a task with `scheduler.add(30) { refresh_cache }`, call `scheduler.start`, and call `scheduler.stop` during shutdown; `stop` wakes and joins task threads. Tasks first run after their interval and callbacks for one task do not overlap. It is not automatically attached to a `Bot` or the canonical daemon scheduler configuration.
+Register process-local periodic callbacks before startup with `bot.every(30) { refresh_cache }`; it returns the bot for chaining. `Bot#run` starts these callbacks after runtime worker setup and always stops and joins scheduler threads during cleanup, including exceptional startup/runtime exit paths. Callbacks first run after their interval and callbacks for one task do not overlap; callback errors do not stop future repetitions. Registration after startup raises `RuntimeError`. `LL::RB::IntervalScheduler` remains available as a standalone helper (`add`, `start`, `stop`). These are process-local interval timers, not the canonical daemon scheduler: they have no persisted schedule configuration, daemon service management, or distributed/cluster execution.
 
 ## Parity boundary
 
