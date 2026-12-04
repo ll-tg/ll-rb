@@ -15,6 +15,29 @@ ruby src/launcher/ll-rb src/launcher/bot.rb
 
 The launcher loads the checkout's runtime, evaluates only the selected entrypoint, verifies that it defines `bot`, and starts polling automatically. Neither entrypoint needs to require the other file or call `run`/`start`. `LL_RB_MODE=webhook` selects webhook mode; `--config configs/config.toml` loads deployment settings. Entrypoints can still be used as normal library definitions when applications choose to manage lifecycle themselves.
 
+### Ruby ecosystem dependencies
+
+Use Ruby's normal gem and `require` mechanisms for application libraries; there is no foreign-language bridge or automatic package installation. Add a gem to the checkout's `Gemfile`, require its library from the bot source, resolve dependencies in the usual way, and launch under Bundler so the selected gem environment is active:
+
+```ruby
+# Gemfile
+gem "httparty", "~> 0.22"
+```
+
+```ruby
+# In the Ruby bot source
+require "httparty"
+status = HTTParty.get("https://status.example.test/health").code
+bot.text { |ctx| ctx.reply("Status: #{status}") }
+```
+
+```sh
+bundle install
+bundle exec ruby src/launcher/ll-rb src/launcher/main.rb
+```
+
+This illustrates standard Bundler resolution and Ruby imports; dependency installation is an operator action, not performed by the runtime. Existing Gemfile dependencies (including WEBrick) are likewise ordinary Ruby gems.
+
 Raw DSL source is detected automatically, so either root entrypoint may contain the syntax directly. The parser and runner are bundled in this repository; the complete route/method catalog is fetched from the authoritative API schema at runtime, with no `.lz` sidecar, local catalog snapshot, or external parser binary:
 
 ```sh
@@ -67,7 +90,7 @@ end
 
 The runtime dispatches `message`, `edited_message`, `channel_post`, `edited_channel_post`, `business_message`, `edited_business_message`, `callback_query`, `inline_query`, `chosen_inline_result`, `shipping_query`, `pre_checkout_query`, `my_chat_member`, `chat_member`, `chat_join_request`, `poll`, `poll_answer`, `message_reaction`, `message_reaction_count`, `chat_boost`, `removed_chat_boost`, `business_connection`, `purchased_paid_media`, `deleted_business_messages`, `guest_message`, `widget_query`, `shared_widget_query`, `managed_bot`, `subscription`, and `stopped_message_generation` events. Register a matching callback with `bot.event(:poll_answer, payload: "...") { |ctx| ... }` or call an event-named helper such as `bot.poll_answer(payload: "...") { |ctx| ... }`.
 
-All methods in the fetched Telegram schema are addressable by their canonical method-free route, using generated parameter order unless a common profile applies. Ruby Hash arguments, snake_case helpers, and Telegram camelCase helpers remain available for ordinary library use. `LL::RB.request_user(...)` and `LL::RB::KeyboardButtonRequestUser.new(...)` construct the `KeyboardButtonRequestUser` object alias.
+All methods in the fetched Telegram schema are addressable by their canonical method-free route, using generated parameter order unless a common profile applies. Ruby Hash arguments, snake_case helpers, and Telegram camelCase helpers remain available for ordinary library use. `LL::RB.request_user(...)` and `LL::RB::KeyboardButtonRequestUser.new(...)` construct the `KeyboardButtonRequestUser` object alias. The native `Telegram` client exposes `call_form`/`call` for schema-validated form-encoded POST, and `call_get` for schema-validated GET query parameters; `call_checked` and `call_get_checked` are explicit names for the same validation contract. API errors expose `error_code`, `retry_after`, `migrate_to_chat_id`, and the response `parameters`; token occurrences are redacted from error text. Per-client pacing applies to these requests. No new automatic retry path is added for GET requests.
 
 Local upload paths must be under an explicitly configured runtime `file_root` (top-level `file_root` or `runtime.file_root` in the TOML config). A relative path such as `./photo.jpg` is converted to a multipart upload when `file_root = "assets"`. Absolute paths, traversal, symlink escapes, non-regular/unreadable files, and files above 16 MiB are rejected; a bare path can also be written `file("photo.jpg")`.
 

@@ -33,11 +33,14 @@ module LL
     ].freeze
 
     class Error < StandardError
-      attr_reader :retry_after
+      attr_reader :retry_after, :error_code, :migrate_to_chat_id, :parameters
 
-      def initialize(message, retry_after: nil)
+      def initialize(message, retry_after: nil, error_code: nil, migrate_to_chat_id: nil, parameters: nil)
         super(message)
         @retry_after = retry_after
+        @error_code = error_code
+        @migrate_to_chat_id = migrate_to_chat_id
+        @parameters = parameters
       end
     end
 
@@ -642,7 +645,7 @@ module LL
           body = JSON.parse(response.body)
           unless response.is_a?(Net::HTTPSuccess) && body.is_a?(Hash) && body["ok"] == true
             params_body = body.is_a?(Hash) && body["parameters"].is_a?(Hash) ? body["parameters"] : {}
-            error = Error.new(body.is_a?(Hash) ? (body["description"] || "Telegram API error") : "Invalid Telegram response", retry_after: params_body["retry_after"])
+            error = telegram_error(body, params_body)
             if attempt < @retry_max_attempts && retry_after?(error.retry_after)
               backoff = [@retry_base_delay * (2**(attempt - 1)), @retry_max_delay].min
               delay = [Float(error.retry_after), backoff].max
@@ -654,9 +657,50 @@ module LL
           return body["result"]
         end
       rescue JSON::ParserError => e
-        raise Error, "invalid Telegram response: #{e.message}"
+        raise Error, "invalid Telegram response: #{redact(e.message)}"
       rescue SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Net::OpenTimeout, Net::ReadTimeout => e
-        raise Error, "Telegram #{canonical} transport failed: #{e.message.gsub(@token, "[REDACTED]")}"
+        raise Error, "Telegram #{canonical} transport failed: #{redact(e.message)}"
+      end
+
+      def call_get(method, params = {})
+        canonical = LL::RB.canonical_api_name(method)
+        validate_method!(canonical)
+        raise ArgumentError, "Telegram parameters must be a Hash" unless params.is_a?(Hash)
+        normalized = normalize_telegram_value(params.each_with_object({}) { |(key, value), out| out[key.to_s] = value })
+        validate_method_params!(canonical, normalized)
+        uri = URI("#{@base_url}/bot#{@token}/#{canonical}")
+        uri.query = URI.encode_www_form(normalized.transform_values { |value| encode_param(value) }) unless normalized.empty?
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = uri.scheme == "https"
+        http.open_timeout = @timeout
+        http.read_timeout = @timeout
+        @api_rate_limiter.wait
+        response = http.get(uri.request_uri)
+        body = JSON.parse(response.body)
+        unless response.is_a?(Net::HTTPSuccess) && body.is_a?(Hash) && body["ok"] == true
+          params_body = body.is_a?(Hash) && body["parameters"].is_a?(Hash) ? body["parameters"] : {}
+          raise telegram_error(body, params_body)
+        end
+        body["result"]
+      rescue JSON::ParserError => e
+        raise Error, "invalid Telegram response: #{redact(e.message)}"
+      rescue SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Net::OpenTimeout, Net::ReadTimeout => e
+        raise Error, "Telegram #{canonical} transport failed: #{redact(e.message)}"
+      end
+
+      # call already serializes a native Hash as form data and validates it
+      # against the loaded schema. These names make that contract explicit.
+      def call_form(method, params = {}) = call(method, params)
+      def call_checked(method, params = {})
+        raise Error, "schema-checked calls require a Telegram API schema" unless @schema
+
+        call(method, params)
+      end
+
+      def call_get_checked(method, params = {})
+        raise Error, "schema-checked calls require a Telegram API schema" unless @schema
+
+        call_get(method, params)
       end
 
       def retry_after?(value)
@@ -716,6 +760,15 @@ module LL
       end
 
       private
+
+      def telegram_error(body, params_body)
+        description = body.is_a?(Hash) ? (body["description"] || "Telegram API error") : "Invalid Telegram response"
+        Error.new(redact(description.to_s), retry_after: params_body["retry_after"],
+                  error_code: body.is_a?(Hash) ? body["error_code"] : nil,
+                  migrate_to_chat_id: params_body["migrate_to_chat_id"], parameters: params_body.dup)
+      end
+
+      def redact(message) = message.to_s.gsub(@token, "[REDACTED]")
 
       def normalize_telegram_value(value)
         case value
@@ -1113,6 +1166,27 @@ module LL
           next if types.empty? || types.include?("any") || types.any? { |type| schema_value_matches_type?(params[name], type) }
 
           raise Error, "Telegram method #{method} parameter #{name} must match schema type #{types.join('|')}"
+        end
+        specifications.each do |item|
+          name = item["name"].to_s
+          next unless params.key?(name) && !params[name].nil?
+
+          minimum = item["minimum"] || item["min"]
+          maximum = item["maximum"] || item["max"]
+          next if minimum.nil? && maximum.nil?
+
+          value = Float(params[name]) rescue nil
+          raise Error, "Telegram method #{method} parameter #{name} must be numeric for schema bounds" unless value&.finite?
+          if minimum
+            bound = Float(minimum) rescue nil
+            raise Error, "Telegram schema has invalid minimum for #{name}" unless bound&.finite?
+            raise Error, "Telegram method #{method} parameter #{name} is below schema minimum #{minimum}" if value < bound
+          end
+          if maximum
+            bound = Float(maximum) rescue nil
+            raise Error, "Telegram schema has invalid maximum for #{name}" unless bound&.finite?
+            raise Error, "Telegram method #{method} parameter #{name} exceeds schema maximum #{maximum}" if value > bound
+          end
         end
       end
 

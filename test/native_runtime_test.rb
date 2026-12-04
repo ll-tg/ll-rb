@@ -383,4 +383,85 @@ class NativeRuntimeTest < Minitest::Test
     error = assert_raises(LL::RB::Error) { telegram.call("example", "items" => "not-an-array") }
     assert_match(/schema type/, error.message)
   end
+
+  def test_telegram_client_supports_get_and_explicit_form_checked_calls
+    server = WEBrick::HTTPServer.new(Port: 0, BindAddress: "127.0.0.1", Logger: WEBrick::Log.new(File::NULL), AccessLog: [])
+    received = Queue.new
+    server.mount_proc("/") do |request, response|
+      received << [request.request_method, request.query, request["content-type"]]
+      response["Content-Type"] = "application/json"
+      response.body = '{"ok":true,"result":"ok"}'
+    end
+    thread = Thread.new { server.start }
+    begin
+      sleep 0.01 until server.status == :Running
+      schema = LL::RB::Schema.new("methods" => {
+        "exampleGet" => {"parameters" => [{"name" => "search", "type" => "String"}]},
+        "sendMessage" => {"parameters" => [{"name" => "text", "type" => "String"}]}
+      })
+      telegram = LL::RB::Telegram.new("secret", schema: schema, base_url: "http://127.0.0.1:#{server.config[:Port]}", requests_per_second: 1000)
+      assert_equal "ok", telegram.call_get_checked("exampleGet", "search" => "a b")
+      assert_equal "ok", telegram.call_form("sendMessage", "text" => "hello world")
+      get = received.pop
+      post = received.pop
+      assert_equal "GET", get[0]
+      assert_equal "a b", get[1]["search"]
+      assert_equal "POST", post[0]
+      assert_match(%r{application/x-www-form-urlencoded}, post[2])
+      assert_raises(LL::RB::Error) { telegram.call_checked("sendMessage", "unknown" => 1) }
+    ensure
+      server.shutdown
+      thread.join
+    end
+  end
+
+  def test_telegram_errors_expose_canonical_metadata_and_redact_token
+    server = WEBrick::HTTPServer.new(Port: 0, BindAddress: "127.0.0.1", Logger: WEBrick::Log.new(File::NULL), AccessLog: [])
+    server.mount_proc("/") do |_request, response|
+      response["Content-Type"] = "application/json"
+      response.body = '{"ok":false,"error_code":400,"description":"bad secret","parameters":{"retry_after":2,"migrate_to_chat_id":-100}}'
+    end
+    thread = Thread.new { server.start }
+    begin
+      sleep 0.01 until server.status == :Running
+      telegram = LL::RB::Telegram.new("secret", base_url: "http://127.0.0.1:#{server.config[:Port]}", requests_per_second: 1000, retry_max_attempts: 1)
+      error = assert_raises(LL::RB::Error) { telegram.call("sendMessage", "text" => "hi") }
+      assert_equal 400, error.error_code
+      assert_equal 2, error.retry_after
+      assert_equal(-100, error.migrate_to_chat_id)
+      assert_equal({"retry_after" => 2, "migrate_to_chat_id" => -100}, error.parameters)
+      assert_equal "bad [REDACTED]", error.message
+      refute_includes error.message, "secret"
+    ensure
+      server.shutdown
+      thread.join
+    end
+  end
+
+  def test_schema_numeric_minimum_and_maximum_are_enforced
+    schema = LL::RB::Schema.new("methods" => {"example" => {"parameters" => [
+      {"name" => "count", "type" => "Integer", "minimum" => 1, "maximum" => 5}
+    ]}})
+    telegram = LL::RB::Telegram.new("test", schema: schema)
+
+    assert telegram.send(:validate_method_params!, "example", {"count" => 1})
+    assert telegram.send(:validate_method_params!, "example", {"count" => "5"})
+    assert_match(/below schema minimum/, assert_raises(LL::RB::Error) {
+      telegram.send(:validate_method_params!, "example", {"count" => 0})
+    }.message)
+    assert_match(/exceeds schema maximum/, assert_raises(LL::RB::Error) {
+      telegram.send(:validate_method_params!, "example", {"count" => 6})
+    }.message)
+  end
+
+  def test_explicit_checked_api_helpers_require_a_loaded_schema
+    telegram = LL::RB::Telegram.new("test", requests_per_second: 1000)
+
+    assert_match(/schema-checked calls require/, assert_raises(LL::RB::Error) {
+      telegram.call_checked("getMe")
+    }.message)
+    assert_match(/schema-checked calls require/, assert_raises(LL::RB::Error) {
+      telegram.call_get_checked("getMe")
+    }.message)
+  end
 end
