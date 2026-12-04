@@ -474,6 +474,11 @@ module LL
         def parse_reply(pattern, event, payload, action, line)
           parts = scan_quoted_prefix(action, line)
           reply, suffix = parts
+          keyboard = parse_inline_keyboard_shorthand(suffix.sub(/\A,\s*/, ""), line) unless suffix.empty?
+          if keyboard
+            return Route.new(pattern: pattern, event: event, payload: payload,
+                             kind: :send_reply, value: {text: reply, modifiers: [], reply_markup: keyboard}, line: line)
+          end
           modifiers = suffix.empty? ? [] : split_modifiers(suffix, line)
           unless modifiers.all? { |word| MODIFIERS.include?(word.downcase) }
             raise SyntaxError.new(line, "unknown inline reply modifier")
@@ -975,6 +980,7 @@ module LL
                 params["disable_notification"] = %w[mute silent quiet].include?(notification) if notification
                 params["protect_content"] = true if route.value[:modifiers].any? { |item| item.downcase == "protect" }
                 params["link_preview_options"] = {"is_disabled" => true} if route.value[:modifiers].any? { |item| item.downcase == "preview_off" }
+                params["reply_markup"] = expand_values(route.value[:reply_markup], ctx) if route.value[:reply_markup]
                 response = ctx.bot.api.call("sendMessage", params)
                 if route.value[:modifiers].any? { |item| item.downcase == "pin" } && response.is_a?(Hash) && response["message_id"]
                   ctx.bot.api.call("pinChatMessage", {"chat_id" => ctx.chat_id, "message_id" => response["message_id"], "disable_notification" => params["disable_notification"]}.compact)

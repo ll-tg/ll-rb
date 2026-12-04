@@ -80,6 +80,31 @@ class LlRbConformanceTest < Minitest::Test
       .send(:parse_inline_keyboard_shorthand, '["literal:colon"]', 1)
   end
 
+  def test_direct_quoted_reply_accepts_compact_inline_keyboard
+    source = '/menu "Choose" ["Primary, menu: ready":"callback, with: colon", Next:go]'
+    program = LL::RB::DSLParser.parse(source, schema: @schema)
+    route = program.routes.first
+
+    assert_equal :send_reply, route.kind
+    assert_equal "Choose", route.value[:text]
+    assert_equal({"inline_keyboard" => [[
+      {"text" => "Primary, menu: ready", "callback_data" => "callback, with: colon"},
+      {"text" => "Next", "callback_data" => "go"}
+    ]]}, route.value[:reply_markup])
+
+    runner = LL::RB::DSLParser::Runner.new(token: "test-token", schema: @schema)
+    bot = runner.run(program)
+    captured = nil
+    bot.api.stub(:call, ->(method, params) { captured = [method, params]; {"message_id" => 1} }) do
+      bot.handle("update_id" => 1, "message" => {"text" => "/menu", "chat" => {"id" => 123}})
+    end
+    assert_equal "sendMessage", captured[0]
+    assert_equal({"inline_keyboard" => [[
+      {"text" => "Primary, menu: ready", "callback_data" => "callback, with: colon"},
+      {"text" => "Next", "callback_data" => "go"}
+    ]]}, captured[1]["reply_markup"])
+  end
+
   def test_invalid_forms_are_rejected
     invalid = [
       ["event:message \"bad\"", /event:/],
