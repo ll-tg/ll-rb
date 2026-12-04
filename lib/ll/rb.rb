@@ -565,6 +565,76 @@ module LL
       end
     end
 
+    # Fixed metric names and label values keep cardinality independent of user
+    # data, Telegram method names, error strings, or update identifiers.
+    class PrometheusMetrics
+      SERIES = {
+        "ll_rb_webhook_requests_total" => {"outcome" => %w[accepted duplicate rejected]},
+        "ll_rb_polling_requests_total" => {"outcome" => %w[success error]},
+        "ll_rb_telegram_api_requests_total" => {"operation" => %w[post get], "outcome" => %w[success error]},
+        "ll_rb_telegram_api_retries_total" => {"reason" => %w[retry_after connect_failure]},
+        "ll_rb_policy_denials_total" => {"stage" => %w[before_update middleware acl authorize rate_policy rate_admission]},
+        "ll_rb_policy_errors_total" => {},
+        "ll_rb_update_dedup_total" => {"outcome" => %w[accepted duplicate]},
+        "ll_rb_queue_enqueued_total" => {},
+        "ll_rb_queue_rejected_total" => {},
+        "ll_rb_queue_processed_total" => {},
+        "ll_rb_queue_failed_total" => {},
+        "ll_rb_queue_retried_total" => {},
+        "ll_rb_dead_letters_total" => {},
+        "ll_rb_queue_processing_total" => {"outcome" => %w[acknowledged retried dead_lettered]}
+      }.freeze
+
+      def initialize
+        @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @mutex = Mutex.new
+        @counters = Hash.new(0)
+      end
+
+      def start!
+        @mutex.synchronize { @started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      end
+
+      def increment(metric, **labels)
+        dimensions = SERIES.fetch(metric.to_s) { raise ArgumentError, "unknown metric series" }
+        labels = labels.transform_keys(&:to_s)
+        raise ArgumentError, "invalid metric labels" unless labels.keys.sort == dimensions.keys.sort &&
+          labels.all? { |key, value| dimensions.fetch(key).include?(value.to_s) }
+        key = [metric.to_s, *labels.sort.flatten.map(&:to_s)]
+        @mutex.synchronize { @counters[key] += 1 }
+      end
+
+      def render(queue_size:, workers:)
+        uptime = @mutex.synchronize { Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at }
+        lines = []
+        SERIES.each do |name, dimensions|
+          lines << "# HELP #{name} Bounded runtime event counter."
+          lines << "# TYPE #{name} counter"
+          combinations = dimensions.values.reduce([[]]) do |sets, values|
+            sets.flat_map { |prefix| values.map { |value| prefix + [value] } }
+          end
+          combinations.each do |values|
+            labels = dimensions.keys.zip(values).map { |key, value| %(#{key}="#{value}") }.join(",")
+            key = [name, *dimensions.keys.zip(values).flatten]
+            value = @mutex.synchronize { @counters[key] }
+            lines << (labels.empty? ? "#{name} #{value}" : "#{name}{#{labels}} #{value}")
+          end
+        end
+        lines.concat([
+          "# HELP ll_rb_queue_size Current pending and in-flight queue records.",
+          "# TYPE ll_rb_queue_size gauge",
+          "ll_rb_queue_size #{Integer(queue_size)}",
+          "# HELP ll_rb_workers Configured worker thread count.",
+          "# TYPE ll_rb_workers gauge",
+          "ll_rb_workers #{Integer(workers)}",
+          "# HELP ll_rb_uptime_seconds Seconds since Bot#run started (or collector creation before run).",
+          "# TYPE ll_rb_uptime_seconds gauge",
+          "ll_rb_uptime_seconds #{uptime}"
+        ])
+        lines.join("\n") + "\n"
+      end
+    end
+
     class ApiRateLimiter
       def initialize(requests_per_second)
         rate = Float(requests_per_second)
@@ -586,7 +656,7 @@ module LL
     class Telegram
       attr_reader :token, :schema
 
-      def initialize(token, schema: nil, timeout: 30, base_url: "https://api.telegram.org", file_root: nil,
+      def initialize(token, schema: nil, timeout: 30, base_url: "https://api.telegram.org", file_root: nil, metrics: nil,
                      requests_per_second: 30, retry_max_attempts: 3, retry_base_delay: 1.0,
                      retry_max_delay: 30.0)
         raise ArgumentError, "token is required" if token.to_s.empty?
@@ -595,6 +665,7 @@ module LL
         @timeout = Float(timeout)
         @base_url = base_url.to_s.sub(%r{/+\z}, "")
         @file_root = file_root && !file_root.to_s.empty? ? File.expand_path(file_root.to_s) : nil
+        @metrics = metrics
         @api_rate_limiter = ApiRateLimiter.new(requests_per_second)
         @retry_max_attempts = Integer(retry_max_attempts)
         @retry_base_delay = Float(retry_base_delay)
@@ -606,6 +677,7 @@ module LL
       end
 
       def call(method, params = {})
+        succeeded = false
         canonical = LL::RB.canonical_api_name(method)
         validate_method!(canonical)
         raise ArgumentError, "Telegram parameters must be a Hash" unless params.is_a?(Hash)
@@ -636,6 +708,7 @@ module LL
           rescue SocketError, SystemCallError, Net::OpenTimeout => e
             transport_attempt += 1
             if safe_connect_failure?(e) && transport_attempt < @retry_max_attempts
+              @metrics&.increment("ll_rb_telegram_api_retries_total", reason: "connect_failure")
               delay = [@retry_base_delay * (2**(transport_attempt - 1)), @retry_max_delay].min
               sleep(delay) if delay.positive?
               next
@@ -648,6 +721,7 @@ module LL
             params_body = body.is_a?(Hash) && body["parameters"].is_a?(Hash) ? body["parameters"] : {}
             error = telegram_error(body, params_body)
             if attempt < @retry_max_attempts && retry_after?(error.retry_after)
+              @metrics&.increment("ll_rb_telegram_api_retries_total", reason: "retry_after")
               backoff = [@retry_base_delay * (2**(attempt - 1)), @retry_max_delay].min
               delay = [Float(error.retry_after), backoff].max
               sleep(delay) if delay.positive?
@@ -655,15 +729,19 @@ module LL
             end
             raise error
           end
+          succeeded = true
           return body["result"]
         end
       rescue JSON::ParserError => e
         raise Error, "invalid Telegram response: #{redact(e.message)}"
       rescue SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Net::OpenTimeout, Net::ReadTimeout => e
         raise Error, "Telegram #{canonical} transport failed: #{redact(e.message)}"
+      ensure
+        @metrics&.increment("ll_rb_telegram_api_requests_total", operation: "post", outcome: succeeded ? "success" : "error")
       end
 
       def call_get(method, params = {})
+        succeeded = false
         canonical = LL::RB.canonical_api_name(method)
         validate_method!(canonical)
         raise ArgumentError, "Telegram parameters must be a Hash" unless params.is_a?(Hash)
@@ -682,11 +760,14 @@ module LL
           params_body = body.is_a?(Hash) && body["parameters"].is_a?(Hash) ? body["parameters"] : {}
           raise telegram_error(body, params_body)
         end
+        succeeded = true
         body["result"]
       rescue JSON::ParserError => e
         raise Error, "invalid Telegram response: #{redact(e.message)}"
       rescue SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError, Net::OpenTimeout, Net::ReadTimeout => e
         raise Error, "Telegram #{canonical} transport failed: #{redact(e.message)}"
+      ensure
+        @metrics&.increment("ll_rb_telegram_api_requests_total", operation: "get", outcome: succeeded ? "success" : "error")
       end
 
       # call already serializes a native Hash as form data and validates it
@@ -1620,6 +1701,10 @@ module LL
         raise Error, "invalid dead-letter store: #{e.message}"
       end
 
+      def will_dead_letter?(record)
+        record.fetch("attempts", 0).to_i + 1 >= @max_attempts
+      end
+
       def replay_dead_letters(ids: nil)
         selected = Array(ids).map(&:to_s)
         replayed = 0
@@ -1794,6 +1879,10 @@ module LL
 
       def dead_letters
         transaction { |store| store[:dead_letters].map(&:dup) }
+      end
+
+      def will_dead_letter?(record)
+        record.fetch("attempts", 0).to_i + 1 >= @max_attempts
       end
 
       def replay_dead_letters(ids: nil)
@@ -2024,7 +2113,8 @@ module LL
         api_retry_max_delay ||= deployment&.fetch("api_retry_max_delay", deployment&.dig("api_retry", "max_delay") || 30.0) || 30.0
         schema ||= Schema.fetch(schema_url)
         file_root = deployment&.fetch("file_root", deployment&.dig("runtime", "file_root"))
-        @telegram = Telegram.new(token, schema: schema, timeout: api_timeout, file_root: file_root,
+        @metrics = PrometheusMetrics.new
+        @telegram = Telegram.new(token, schema: schema, timeout: api_timeout, file_root: file_root, metrics: @metrics,
                                  requests_per_second: api_requests_per_second,
                                  retry_max_attempts: api_retry_max_attempts,
                                  retry_base_delay: api_retry_base_delay,
@@ -2070,6 +2160,7 @@ module LL
         end
         checkpoint_path = spool_path.to_s.empty? ? "" : "#{spool_path}.webhook-dedup.ledger"
         @webhook_checkpoint = WebhookUpdateLedger.new(checkpoint_path)
+        @http_server = nil
       end
 
       def api = @telegram
@@ -2154,7 +2245,12 @@ module LL
 
       def enqueue(update)
         raise Error, "invalid Telegram update" unless valid_update?(update)
-        @queue.push(update)
+        record = @queue.push(update)
+        @metrics.increment("ll_rb_queue_enqueued_total")
+        record
+      rescue StandardError
+        @metrics.increment("ll_rb_queue_rejected_total")
+        raise
       end
 
       def valid_update?(update)
@@ -2170,20 +2266,42 @@ module LL
           update = transformed
         end
         context = Context.new(update, self)
-        return context if @update_policies.any? { |policy| denied_policy_decision?(policy.call(context)) }
-        @middleware.each do |hook|
-          decision = hook.call(context)
-          return context if denied_policy_decision?(decision)
+        @update_policies.each do |policy|
+          if denied_policy_decision?(evaluate_policy { policy.call(context) })
+            @metrics.increment("ll_rb_policy_denials_total", stage: "before_update")
+            return context
+          end
         end
-        return context if @acl && !@acl.check("telegram", "telegram.receive", context: context)
-        @authorization.each { |policy| return context if denied_policy_decision?(policy.call(context)) }
+        @middleware.each do |hook|
+          decision = evaluate_policy { hook.call(context) }
+          if denied_policy_decision?(decision)
+            @metrics.increment("ll_rb_policy_denials_total", stage: "middleware")
+            return context
+          end
+        end
+        if @acl && !evaluate_policy { @acl.check("telegram", "telegram.receive", context: context) }
+          @metrics.increment("ll_rb_policy_denials_total", stage: "acl")
+          return context
+        end
+        @authorization.each do |policy|
+          if denied_policy_decision?(evaluate_policy { policy.call(context) })
+            @metrics.increment("ll_rb_policy_denials_total", stage: "authorize")
+            return context
+          end
+        end
         @rate_policies.each do |policy|
-          decision = policy.call(context)
-          return context if denied_policy_decision?(decision)
+          decision = evaluate_policy { policy.call(context) }
+          if denied_policy_decision?(decision)
+            @metrics.increment("ll_rb_policy_denials_total", stage: "rate_policy")
+            return context
+          end
           if decision.is_a?(Hash)
             bucket = decision.key?(:bucket) ? decision[:bucket] : decision["bucket"]
             cost = decision.key?(:cost) ? decision[:cost] : decision.fetch("cost", 1)
-            return context unless @policy_rate_limiter.allow?(bucket, cost: cost)
+            unless @policy_rate_limiter.allow?(bucket, cost: cost)
+              @metrics.increment("ll_rb_policy_denials_total", stage: "rate_admission")
+              return context
+            end
           end
         end
         @audit&.record("telegram", "update", "allowed")
@@ -2210,6 +2328,7 @@ module LL
       def stop
         @stop = true
         @queue.close
+        @http_server&.shutdown
         @lease_monitor_mutex.synchronize { @lease_monitor_condition.broadcast }
         true
       end
@@ -2221,6 +2340,7 @@ module LL
       def run(mode: "polling", listen: "127.0.0.1:8080", webhook_path: "/telegram/webhook",
               webhook_secret: nil, tls: {})
         raise ArgumentError, "mode must be polling or webhook" unless %w[polling webhook].include?(mode.to_s)
+        @metrics.start!
         @stop = false
         if mode.to_s == "polling" && @lease && !@lease.acquire
           raise Error, "another process owns the polling lease"
@@ -2256,6 +2376,13 @@ module LL
 
       def denied_policy_decision?(decision)
         decision == false || (decision.respond_to?(:[]) && (decision[:allow] == false || decision["allow"] == false))
+      end
+
+      def evaluate_policy
+        yield
+      rescue StandardError
+        @metrics.increment("ll_rb_policy_errors_total")
+        raise
       end
 
       def route_matches?(spec, context)
@@ -2374,9 +2501,22 @@ module LL
           break unless record
           begin
             handle(record["update"])
-            @queue.ack(record)
+            if @queue.ack(record)
+              @metrics.increment("ll_rb_queue_processing_total", outcome: "acknowledged")
+              @metrics.increment("ll_rb_queue_processed_total")
+            end
           rescue StandardError => error
-            @queue.fail(record, error)
+            dead_lettering = @queue.respond_to?(:will_dead_letter?) && @queue.will_dead_letter?(record)
+            if @queue.fail(record, error)
+              @metrics.increment("ll_rb_queue_failed_total")
+              outcome = dead_lettering ? "dead_lettered" : "retried"
+              @metrics.increment("ll_rb_queue_processing_total", outcome: outcome)
+              if dead_lettering
+                @metrics.increment("ll_rb_dead_letters_total")
+              else
+                @metrics.increment("ll_rb_queue_retried_total")
+              end
+            end
           end
         end
       end
@@ -2416,6 +2556,7 @@ module LL
           begin
             batch = @telegram.updates(offset: offset, limit: @polling_limit, timeout: @polling_timeout)
             raise Error, "getUpdates result must be an Array" unless batch.is_a?(Array)
+            @metrics.increment("ll_rb_polling_requests_total", outcome: "success")
             ensure_polling_ownership!
             batch.each do |update|
               break if @stop
@@ -2438,6 +2579,7 @@ module LL
             end
             backoff = 1.0
           rescue StandardError => error
+            @metrics.increment("ll_rb_polling_requests_total", outcome: "error")
             warn "ll-rb polling: #{error.message}" unless @stop
             sleep(backoff) unless @stop
             backoff = [backoff * 2, 30.0].min
@@ -2496,6 +2638,7 @@ module LL
         host, port = listen.to_s.split(":", 2)
         server = WEBrick::HTTPServer.new(BindAddress: host, Port: Integer(port || 8080), AccessLog: [],
           Logger: WEBrick::Log.new($stderr, WEBrick::Log::WARN), **tls_options(tls))
+        @http_server = server
         server.mount_proc(path) do |request, response|
           begin
             raise Error, "webhook only accepts POST" unless request.request_method == "POST"
@@ -2513,6 +2656,8 @@ module LL
               enqueue(update)
             end
             duplicate = admission == :duplicate
+            @metrics.increment("ll_rb_update_dedup_total", outcome: duplicate ? "duplicate" : "accepted")
+            @metrics.increment("ll_rb_webhook_requests_total", outcome: duplicate ? "duplicate" : "accepted")
             # Queue admission and this checkpoint cannot form one filesystem
             # transaction. Persist only after successful admission; a crash in
             # between may cause a replay, so handlers still need idempotency.
@@ -2520,9 +2665,11 @@ module LL
             response.status = 202
             response.body = "accepted\n"
           rescue JSON::ParserError
+            @metrics.increment("ll_rb_webhook_requests_total", outcome: "rejected")
             response.status = 400
             response.body = "invalid JSON\n"
           rescue StandardError => error
+            @metrics.increment("ll_rb_webhook_requests_total", outcome: "rejected")
             response.status = if error.message.include?("too large")
                                 413
                               elsif error.message.include?("secret")
@@ -2538,8 +2685,8 @@ module LL
         server.mount_proc("/healthz") { |_request, response| response["Content-Type"] = "application/json"; response.body = JSON.generate(health) }
         server.mount_proc("/readyz") { |_request, response| response.status = (@stop ? 503 : 200); response.body = JSON.generate(health) }
         server.mount_proc("/metrics") do |_request, response|
-          response["Content-Type"] = "text/plain"
-          response.body = "ll_rb_queue_size #{@queue.size}\nll_rb_workers #{@worker_count}\n"
+          response["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
+          response.body = @metrics.render(queue_size: @queue.size, workers: @worker_count)
         end
         trap("TERM") { server.shutdown }
         trap("INT") { server.shutdown }

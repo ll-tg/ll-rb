@@ -338,6 +338,152 @@ class NativeRuntimeTest < Minitest::Test
     end
   end
 
+  def test_webhook_health_readiness_and_metrics_endpoints_report_bounded_outcomes
+    bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                          spool_path: "", dlq_path: "", workers: 0)
+    runtime = Thread.new do
+      bot.run(mode: "webhook", listen: "127.0.0.1:0", webhook_secret: "hook-secret")
+    end
+    begin
+      Timeout.timeout(2) do
+        sleep 0.005 until (server = bot.instance_variable_get(:@http_server)) && server.status == :Running
+      end
+      server = bot.instance_variable_get(:@http_server)
+      origin = URI("http://127.0.0.1:#{server.config[:Port]}")
+      post_update = lambda do |secret, update_id|
+        uri = origin.dup
+        uri.path = "/telegram/webhook"
+        request = Net::HTTP::Post.new(uri)
+        request["X-Telegram-Bot-Api-Secret-Token"] = secret
+        request.body = JSON.generate("update_id" => update_id, "message" => {"text" => "metric test"})
+        Net::HTTP.start(uri.host, uri.port) { |http| http.request(request) }
+      end
+
+      assert_equal "202", post_update.call("hook-secret", 101).code
+      duplicate = post_update.call("hook-secret", 101)
+      assert_equal "202", duplicate.code
+      assert_equal "true", duplicate["X-LL-RB-Duplicate"]
+      assert_equal "403", post_update.call("wrong-secret", 102).code
+
+      health_uri = origin.dup
+      health_uri.path = "/healthz"
+      health = Net::HTTP.get_response(health_uri)
+      assert_equal "200", health.code
+      assert_equal 1, JSON.parse(health.body).fetch("queue")
+      ready_uri = origin.dup
+      ready_uri.path = "/readyz"
+      assert_equal "200", Net::HTTP.get_response(ready_uri).code
+
+      metrics_uri = origin.dup
+      metrics_uri.path = "/metrics"
+      metrics = Net::HTTP.get_response(metrics_uri)
+      assert_equal "200", metrics.code
+      assert_match(/text\/plain; version=0\.0\.4/, metrics["Content-Type"])
+      assert_match(/ll_rb_webhook_requests_total\{outcome="accepted"\} 1/, metrics.body)
+      assert_match(/ll_rb_webhook_requests_total\{outcome="duplicate"\} 1/, metrics.body)
+      assert_match(/ll_rb_webhook_requests_total\{outcome="rejected"\} 1/, metrics.body)
+      assert_match(/ll_rb_update_dedup_total\{outcome="duplicate"\} 1/, metrics.body)
+      assert_match(/ll_rb_queue_enqueued_total 1/, metrics.body)
+      assert_match(/ll_rb_uptime_seconds [0-9.]+/, metrics.body)
+      refute_match(/101|102|hook-secret|wrong-secret/, metrics.body)
+    ensure
+      bot.stop
+      runtime.join(2)
+      runtime.kill if runtime.alive?
+    end
+  end
+
+  def test_policy_metrics_use_fixed_labels_and_preserve_fail_closed_errors
+    bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                          spool_path: "", dlq_path: "", workers: 0)
+    bot.authorize { false }
+    bot.handle("update_id" => 201, "message" => {"text" => "denied"})
+    metrics = bot.instance_variable_get(:@metrics)
+    assert_match(/ll_rb_policy_denials_total\{stage="authorize"\} 1/, metrics.render(queue_size: 0, workers: 0))
+
+    failing = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                              spool_path: "", dlq_path: "", workers: 0)
+    failing.before_update { raise "policy backend unavailable" }
+    assert_raises(RuntimeError) { failing.handle("update_id" => 202, "message" => {"text" => "error"}) }
+    assert_match(/ll_rb_policy_errors_total 1/, failing.instance_variable_get(:@metrics).render(queue_size: 0, workers: 0))
+    assert_raises(ArgumentError) { metrics.increment("ll_rb_policy_denials_total", stage: "user:201") }
+  end
+
+  def test_telegram_api_metrics_count_outcomes_and_only_safe_retry_attempts
+    server = WEBrick::HTTPServer.new(Port: 0, BindAddress: "127.0.0.1", Logger: WEBrick::Log.new(File::NULL), AccessLog: [])
+    mode = :retry_then_success
+    calls = 0
+    server.mount_proc("/") do |_request, response|
+      calls += 1
+      response["Content-Type"] = "application/json"
+      response.body = if mode == :retry_then_success && calls == 1
+                        '{"ok":false,"error_code":429,"description":"slow down","parameters":{"retry_after":0}}'
+                      elsif mode == :failure
+                        '{"ok":false,"error_code":400,"description":"bad request"}'
+                      else
+                        '{"ok":true,"result":{"id":1}}'
+                      end
+    end
+    thread = Thread.new { server.start }
+    begin
+      sleep 0.005 until server.status == :Running
+      bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                            spool_path: "", dlq_path: "", workers: 0, api_requests_per_second: 1000,
+                            api_retry_max_attempts: 2, api_retry_base_delay: 0, api_retry_max_delay: 0)
+      bot.api.instance_variable_set(:@base_url, "http://127.0.0.1:#{server.config[:Port]}")
+
+      assert_equal({"id" => 1}, bot.api.call("getMe"))
+      mode = :failure
+      assert_raises(LL::RB::Error) { bot.api.call("getMe") }
+      mode = :success
+      assert_equal({"id" => 1}, bot.api.call_get("getMe"))
+      metrics = bot.instance_variable_get(:@metrics).render(queue_size: 0, workers: 0)
+      assert_match(/ll_rb_telegram_api_requests_total\{operation="post",outcome="success"\} 1/, metrics)
+      assert_match(/ll_rb_telegram_api_requests_total\{operation="post",outcome="error"\} 1/, metrics)
+      assert_match(/ll_rb_telegram_api_requests_total\{operation="get",outcome="success"\} 1/, metrics)
+      assert_match(/ll_rb_telegram_api_retries_total\{reason="retry_after"\} 1/, metrics)
+    ensure
+      server.shutdown
+      thread.join
+    end
+  end
+
+  def test_queue_retry_and_dead_letter_metrics_follow_durable_transitions
+    Dir.mktmpdir do |dir|
+      bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                            spool_path: File.join(dir, "retry.spool"), dlq_path: File.join(dir, "retry.dlq"),
+                            max_attempts: 2, base_delay: 0, workers: 0)
+      attempts = 0
+      bot.on_update do
+        attempts += 1
+        raise "first attempt" if attempts == 1
+      end
+      bot.enqueue("update_id" => 301, "message" => {"text" => "retry"})
+      worker = Thread.new { bot.send(:worker_loop) }
+      Timeout.timeout(2) { sleep 0.005 until bot.instance_variable_get(:@metrics).render(queue_size: 0, workers: 0).include?("ll_rb_queue_processed_total 1") }
+      bot.stop
+      worker.join(2)
+      retry_metrics = bot.instance_variable_get(:@metrics).render(queue_size: 0, workers: 0)
+      assert_match(/ll_rb_queue_failed_total 1/, retry_metrics)
+      assert_match(/ll_rb_queue_retried_total 1/, retry_metrics)
+      assert_match(/ll_rb_queue_processed_total 1/, retry_metrics)
+
+      dlq_bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
+                                spool_path: File.join(dir, "dlq.spool"), dlq_path: File.join(dir, "dlq.store"),
+                                max_attempts: 1, base_delay: 0, workers: 0)
+      dlq_bot.on_update { raise "terminal failure" }
+      dlq_bot.enqueue("update_id" => 302, "message" => {"text" => "dead letter"})
+      dlq_worker = Thread.new { dlq_bot.send(:worker_loop) }
+      Timeout.timeout(2) { sleep 0.005 until dlq_bot.queue.dead_letters.length == 1 }
+      dlq_bot.stop
+      dlq_worker.join(2)
+      dlq_metrics = dlq_bot.instance_variable_get(:@metrics).render(queue_size: 0, workers: 0)
+      assert_match(/ll_rb_queue_failed_total 1/, dlq_metrics)
+      assert_match(/ll_rb_dead_letters_total 1/, dlq_metrics)
+      refute_match(/ll_rb_queue_retried_total 1/, dlq_metrics)
+    end
+  end
+
   def test_dsl_runner_applies_deployment_config_to_bot
     Dir.mktmpdir do |dir|
       config = LL::RB::Config.new(
