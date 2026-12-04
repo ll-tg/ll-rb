@@ -604,7 +604,8 @@ module LL
         @mutex.synchronize { @counters[key] += 1 }
       end
 
-      def render(queue_size:, workers:)
+      def render(queue_size:, workers:, queue_pending: nil, queue_inflight: 0,
+                 queue_spool_bytes: 0, queue_durable: false)
         uptime = @mutex.synchronize { Process.clock_gettime(Process::CLOCK_MONOTONIC) - @started_at }
         lines = []
         SERIES.each do |name, dimensions|
@@ -624,6 +625,18 @@ module LL
           "# HELP ll_rb_queue_size Current pending and in-flight queue records.",
           "# TYPE ll_rb_queue_size gauge",
           "ll_rb_queue_size #{Integer(queue_size)}",
+          "# HELP ll_rb_queue_pending Current records waiting to be processed.",
+          "# TYPE ll_rb_queue_pending gauge",
+          "ll_rb_queue_pending #{Integer(queue_pending.nil? ? queue_size : queue_pending)}",
+          "# HELP ll_rb_queue_inflight Current records being processed by workers.",
+          "# TYPE ll_rb_queue_inflight gauge",
+          "ll_rb_queue_inflight #{Integer(queue_inflight)}",
+          "# HELP ll_rb_queue_spool_bytes Current durable queue spool size in bytes.",
+          "# TYPE ll_rb_queue_spool_bytes gauge",
+          "ll_rb_queue_spool_bytes #{Integer(queue_spool_bytes)}",
+          "# HELP ll_rb_queue_durable Whether the queue has a durable spool configured (1 or 0).",
+          "# TYPE ll_rb_queue_durable gauge",
+          "ll_rb_queue_durable #{queue_durable ? 1 : 0}",
           "# HELP ll_rb_workers Configured worker thread count.",
           "# TYPE ll_rb_workers gauge",
           "ll_rb_workers #{Integer(workers)}",
@@ -1602,6 +1615,23 @@ module LL
 
       def size = @mutex.synchronize { @items.length + @inflight.length }
 
+      def stats
+        @mutex.synchronize do
+          durable = !@spool.nil? && !@spool.to_s.empty?
+          spool_bytes = if durable && File.file?(@spool)
+                          begin
+                            File.size(@spool)
+                          rescue SystemCallError
+                            0
+                          end
+                        else
+                          0
+                        end
+          {pending: @items.length, inflight: @inflight.length,
+           spool_bytes: spool_bytes, durable: durable}
+        end
+      end
+
       def push(update)
         raise Error, "update must be a Hash" unless update.is_a?(Hash)
         @mutex.synchronize do
@@ -1808,6 +1838,19 @@ module LL
           recover_expired!(store)
           store[:items].length + store[:inflight].length
         end
+      end
+
+      def stats
+        snapshot = transaction do |store|
+          recover_expired!(store)
+          {pending: store[:items].length, inflight: store[:inflight].length}
+        end
+        spool_bytes = begin
+          File.size(@path)
+        rescue SystemCallError
+          0
+        end
+        snapshot.merge(spool_bytes: spool_bytes, durable: true)
       end
 
       def push(update)
@@ -2686,7 +2729,17 @@ module LL
         server.mount_proc("/readyz") { |_request, response| response.status = (@stop ? 503 : 200); response.body = JSON.generate(health) }
         server.mount_proc("/metrics") do |_request, response|
           response["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
-          response.body = @metrics.render(queue_size: @queue.size, workers: @worker_count)
+          stats = if @queue.respond_to?(:stats)
+                    @queue.stats
+                  else
+                    {pending: @queue.size, inflight: 0, spool_bytes: 0, durable: false}
+                  end
+          queue_pending = Integer(stats.fetch(:pending, 0))
+          queue_inflight = Integer(stats.fetch(:inflight, 0))
+          response.body = @metrics.render(queue_size: queue_pending + queue_inflight,
+            workers: @worker_count, queue_pending: queue_pending,
+            queue_inflight: queue_inflight, queue_spool_bytes: stats.fetch(:spool_bytes, 0),
+            queue_durable: stats.fetch(:durable, false))
         end
         trap("TERM") { server.shutdown }
         trap("INT") { server.shutdown }

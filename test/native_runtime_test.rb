@@ -73,6 +73,11 @@ class NativeRuntimeTest < Minitest::Test
       first = LL::RB::SharedDurableQueue.new(path: path, poll_interval: 0.005)
       second = LL::RB::SharedDurableQueue.new(path: path, poll_interval: 0.005)
       first.push("update_id" => 41)
+      pending = first.stats
+      assert_equal 1, pending.fetch(:pending)
+      assert_equal 0, pending.fetch(:inflight)
+      assert_operator pending.fetch(:spool_bytes), :>, 0
+      assert_equal true, pending.fetch(:durable)
       ready = Queue.new
       start = Queue.new
       results = Queue.new
@@ -94,6 +99,9 @@ class NativeRuntimeTest < Minitest::Test
       assert_equal 1, outcomes.count { |record| record.is_a?(Hash) }
       assert_equal 1, outcomes.count(&:nil?)
       owner = outcomes.compact.first
+      inflight = second.stats
+      assert_equal 0, inflight.fetch(:pending)
+      assert_equal 1, inflight.fetch(:inflight)
       refute first.ack(owner.merge("_claim_token" => "not-the-owner"))
       assert first.ack(owner)
       assert_equal 0, second.size
@@ -338,6 +346,27 @@ class NativeRuntimeTest < Minitest::Test
     end
   end
 
+  def test_durable_queue_stats_track_pending_inflight_and_spool_bytes
+    Dir.mktmpdir do |dir|
+      queue = LL::RB::DurableQueue.new(capacity: 4, spool_path: File.join(dir, "spool"), dlq_path: File.join(dir, "dlq"))
+      queue.push("update_id" => 1)
+      pending = queue.stats
+      assert_equal 1, pending.fetch(:pending)
+      assert_equal 0, pending.fetch(:inflight)
+      assert_operator pending.fetch(:spool_bytes), :>, 0
+      assert_equal true, pending.fetch(:durable)
+
+      record = queue.pop
+      inflight = queue.stats
+      assert_equal 0, inflight.fetch(:pending)
+      assert_equal 1, inflight.fetch(:inflight)
+      queue.ack(record)
+      empty = queue.stats
+      assert_equal 0, empty.fetch(:pending)
+      assert_equal 0, empty.fetch(:inflight)
+    end
+  end
+
   def test_webhook_health_readiness_and_metrics_endpoints_report_bounded_outcomes
     bot = LL::RB::Bot.new(token: "test-token", schema: LL::RB::Schema.new({"methods" => {}}),
                           spool_path: "", dlq_path: "", workers: 0)
@@ -384,6 +413,10 @@ class NativeRuntimeTest < Minitest::Test
       assert_match(/ll_rb_webhook_requests_total\{outcome="rejected"\} 1/, metrics.body)
       assert_match(/ll_rb_update_dedup_total\{outcome="duplicate"\} 1/, metrics.body)
       assert_match(/ll_rb_queue_enqueued_total 1/, metrics.body)
+      assert_match(/ll_rb_queue_pending 1/, metrics.body)
+      assert_match(/ll_rb_queue_inflight 0/, metrics.body)
+      assert_match(/ll_rb_queue_spool_bytes 0/, metrics.body)
+      assert_match(/ll_rb_queue_durable 0/, metrics.body)
       assert_match(/ll_rb_uptime_seconds [0-9.]+/, metrics.body)
       refute_match(/101|102|hook-secret|wrong-secret/, metrics.body)
     ensure
