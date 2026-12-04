@@ -346,7 +346,11 @@ class NativeRuntimeTest < Minitest::Test
         "dlq_path" => "",
         "workers" => 0,
         "file_root" => dir,
-        "api_requests_per_second" => 1_000
+        "api_requests_per_second" => 1_000,
+        "api_retry_max_attempts" => 5,
+        "api_retry_base_delay" => 0.25,
+        "api_retry_max_delay" => 2.0,
+        "api_retry" => {"max_attempts" => 2, "base_delay" => 0.5, "max_delay" => 1.0}
       )
       schema = LL::RB::Schema.new("methods" => {"sendMessage" => {"parameters" => []}})
       runner = LL::RB::DSLParser::Runner.new(token: "test-token", config: config, schema: schema)
@@ -359,7 +363,22 @@ class NativeRuntimeTest < Minitest::Test
       assert_equal 3, bot.queue.instance_variable_get(:@capacity)
       assert_equal 0, bot.instance_variable_get(:@worker_count)
       assert_equal File.expand_path(dir), bot.telegram.instance_variable_get(:@file_root)
+      assert_equal 5, bot.telegram.instance_variable_get(:@retry_max_attempts)
+      assert_equal 0.25, bot.telegram.instance_variable_get(:@retry_base_delay)
+      assert_equal 2.0, bot.telegram.instance_variable_get(:@retry_max_delay)
       assert_equal({"workers" => 99}, Thread.current[thread_key])
+
+      nested = LL::RB::Config.new(
+        "spool_path" => "",
+        "dlq_path" => "",
+        "workers" => 0,
+        "api_retry" => {"max_attempts" => 4, "base_delay" => 0.75, "max_delay" => 3.0}
+      )
+      nested_bot = LL::RB::DSLParser::Runner.new(token: "test-token", config: nested, schema: schema)
+        .run(LL::RB::DSLParser::Program.new(routes: []))
+      assert_equal 4, nested_bot.telegram.instance_variable_get(:@retry_max_attempts)
+      assert_equal 0.75, nested_bot.telegram.instance_variable_get(:@retry_base_delay)
+      assert_equal 3.0, nested_bot.telegram.instance_variable_get(:@retry_max_delay)
     ensure
       Thread.current[thread_key] = prior
     end

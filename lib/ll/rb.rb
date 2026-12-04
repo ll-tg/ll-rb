@@ -2017,9 +2017,11 @@ module LL
         polling_limit ||= deployment&.dig("telegram", "polling_limit") || 100
         api_timeout ||= deployment&.fetch("api_timeout", 30) || 30
         api_requests_per_second ||= deployment&.fetch("api_requests_per_second", 30) || 30
-        api_retry_max_attempts ||= deployment&.dig("api_retry", "max_attempts") || 3
-        api_retry_base_delay ||= deployment&.dig("api_retry", "base_delay") || 1.0
-        api_retry_max_delay ||= deployment&.dig("api_retry", "max_delay") || 30.0
+        # Accept the documented flat config keys, while keeping the early
+        # nested api_retry table working for deployments that already use it.
+        api_retry_max_attempts ||= deployment&.fetch("api_retry_max_attempts", deployment&.dig("api_retry", "max_attempts") || 3) || 3
+        api_retry_base_delay ||= deployment&.fetch("api_retry_base_delay", deployment&.dig("api_retry", "base_delay") || 1.0) || 1.0
+        api_retry_max_delay ||= deployment&.fetch("api_retry_max_delay", deployment&.dig("api_retry", "max_delay") || 30.0) || 30.0
         schema ||= Schema.fetch(schema_url)
         file_root = deployment&.fetch("file_root", deployment&.dig("runtime", "file_root"))
         @telegram = Telegram.new(token, schema: schema, timeout: api_timeout, file_root: file_root,
