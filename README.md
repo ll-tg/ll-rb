@@ -1,6 +1,6 @@
 # lazygram — Ruby port
 
-This repository retains its `ll-rb` name and remote, while the product/framework name is **lazygram**. The official `src/launcher/ll-rb` launcher accepts either ordinary Ruby bots or raw canonical lazygram DSL stored in one `.rb` file; a separate `.lz` file or lazygram executable is not required.
+This repository retains its `ll-rb` name and remote, while the product/framework name is **lazygram**.
 
 ## Requirements and quick start
 
@@ -38,7 +38,7 @@ bundle exec ruby src/launcher/ll-rb src/launcher/main.rb
 
 This illustrates standard Bundler resolution and Ruby imports; dependency installation is an operator action, not performed by the runtime. Existing Gemfile dependencies (including WEBrick) are likewise ordinary Ruby gems.
 
-Raw DSL source is detected automatically, so either root entrypoint may contain the syntax directly. The parser and runner are bundled in this repository; the complete route/method catalog is fetched from the authoritative API schema at runtime, with no `.lz` sidecar, local catalog snapshot, or external parser binary:
+Raw DSL source is detected automatically, so either root entrypoint may contain the syntax directly.
 
 ```sh
 export TELEGRAM_BOT_TOKEN='...'
@@ -96,11 +96,11 @@ Local upload paths must be under an explicitly configured runtime `file_root` (t
 
 See api.md, security.md, storage.md, and config.toml.example. The runtime retains schema-aware Telegram API validation, long polling and webhook delivery, TLS/mTLS, health/readiness/metrics, durable update spooling, retries/dead letters and replay, offset persistence, worker threads, TOML configuration, native Ruby middleware/policy stages, ACL/audit logging, expiring polling leases, and safe TLS certificate reload primitives.
 
-For a direct inventory of shortest-syntax coverage and known differences from the reference runtime, see lazygram-parity.md. This Ruby target does not claim full parity with the reference daemon.
+For a detailed inventory of shortest-syntax coverage and implementation boundaries, see lazygram-parity.md.
 
 ## Scope and validation
 
-The Ruby port implements the canonical route/API source grammar in a bundled parser, but it does not claim complete execution parity with the reference daemon. Language blocks (`@language` and named language targets), foreign runtimes, multi-node clustering, and daemon bridge features are outside this implementation's supported scope. Ordinary Ruby callbacks and native Ruby library entrypoints remain supported.
+The Ruby parser implements the supported route/API source grammar in a bundled parser; its runtime boundaries are documented in lazygram-parity.md. Language blocks (`@language` and named language targets), foreign runtimes, multi-node clustering, and daemon bridge features are outside this implementation's supported scope. Ordinary Ruby callbacks and native Ruby library entrypoints remain supported.
 
 Run the complete test set and syntax checks with native Ruby commands:
 
@@ -125,4 +125,4 @@ shortest-syntax-bot.rb contains raw shortest DSL (not Ruby wrapper code). Parse/
 ruby -Ilib -e 'require "ll/rb"; LL::RB::DSLParser.parse(File.read("examples/shortest-syntax-bot.rb"))'
 ```
 
-The Ruby parser validates the source from its contents and needs no `.lz` sidecar. The launcher accepts this `.rb` file, detects its raw shortest-syntax source, fetches the configured API schema, and starts the bot automatically (polling by default). To parse without connecting to Telegram, use the parser-only command above.
+The launcher accepts this `.rb` file, detects its raw shortest-syntax source, fetches the configured API schema, and starts the bot automatically (polling by default). To parse without connecting to Telegram, use the parser-only command above.

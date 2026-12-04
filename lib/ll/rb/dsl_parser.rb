@@ -7,7 +7,7 @@ require "stringio"
 module LL
   module RB
     # Parser/runner for canonical lazygram source embedded directly in a .rb file.
-    # Route and parameter metadata comes from the upstream ll-tg/api schema fetched
+    # Route and parameter metadata comes from the current Telegram API schema fetched
     # at runtime; this implementation keeps no local API catalog snapshot.
     module DSLParser
       # Native Ruby behavior belongs in ordinary Ruby callbacks; the .rb source
